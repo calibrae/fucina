@@ -1,6 +1,7 @@
 mod client;
 mod config;
 mod expr;
+mod logfile;
 mod poller;
 mod proto;
 mod reporter;
@@ -108,6 +109,13 @@ pub fn log_file_path() -> Option<PathBuf> {
         .map(|h| PathBuf::from(h).join("Library/Logs/Fucina/fucina.log"))
 }
 
+/// INFO unless `RUST_LOG` says otherwise. DEBUG logs three lines per idle
+/// poll, every 2 s: set `RUST_LOG=fucina=debug` to get them.
+fn log_filter() -> tracing_subscriber::EnvFilter {
+    tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("fucina=info"))
+}
+
 fn main() -> Result<()> {
     // Finder/LaunchServices may pass a -psn_X_Y process-serial-number arg
     // when launching .app bundles. Strip it before clap sees argv.
@@ -144,22 +152,31 @@ fn main() -> Result<()> {
             .parent()
             .map(|p| p.to_path_buf())
             .unwrap_or_else(|| PathBuf::from("."));
-        let appender = tracing_appender::rolling::never(dir, file_name);
-        let (nb, guard) = tracing_appender::non_blocking(appender);
-        let filter = tracing_subscriber::EnvFilter::from_default_env()
-            .add_directive("fucina=debug".parse().unwrap());
-        tracing_subscriber::fmt()
-            .with_env_filter(filter)
-            .with_writer(nb)
-            .with_ansi(false)
-            .init();
-        Some(guard)
+        let live = dir.join(file_name);
+        match logfile::RotatingFile::open(&live, logfile::MAX_BYTES, logfile::KEEP) {
+            Ok(appender) => {
+                let (nb, guard) = tracing_appender::non_blocking(appender);
+                tracing_subscriber::fmt()
+                    .with_env_filter(log_filter())
+                    .with_writer(nb)
+                    .with_ansi(false)
+                    .init();
+                Some(guard)
+            }
+            Err(e) => {
+                eprintln!(
+                    "fucina: cannot open {}: {e}, logging to stderr",
+                    live.display()
+                );
+                tracing_subscriber::fmt()
+                    .with_env_filter(log_filter())
+                    .init();
+                None
+            }
+        }
     } else {
         tracing_subscriber::fmt()
-            .with_env_filter(
-                tracing_subscriber::EnvFilter::from_default_env()
-                    .add_directive("fucina=debug".parse().unwrap()),
-            )
+            .with_env_filter(log_filter())
             .init();
         None
     };
