@@ -63,12 +63,59 @@ fn state_is_cancelled(state: &serde_json::Value) -> bool {
     }
 }
 
+/// Fragments shorter than this are not masked: hiding every "1" or "on" in
+/// a log would shred it and protect nothing worth protecting.
+const MIN_MASK_LEN: usize = 4;
+
+/// Secret values that must never reach a job log, each whole and line by
+/// line, the way GitHub masks a multi-line secret. A step reads its log
+/// line by line, so a private key shows up one line at a time.
+#[derive(Default)]
+pub struct Masker {
+    /// Longest first, so a value is masked before a fragment of it.
+    needles: Vec<String>,
+}
+
+impl Masker {
+    pub fn new<'a>(secrets: impl IntoIterator<Item = &'a String>) -> Self {
+        let mut needles: Vec<String> = Vec::new();
+        for secret in secrets {
+            for part in std::iter::once(secret.as_str()).chain(secret.lines()) {
+                let part = part.trim();
+                if part.chars().count() >= MIN_MASK_LEN && !needles.iter().any(|n| n == part) {
+                    needles.push(part.to_string());
+                }
+            }
+        }
+        needles.sort_by_key(|n| std::cmp::Reverse(n.len()));
+        Self { needles }
+    }
+
+    pub fn hits(&self, text: &str) -> bool {
+        self.needles.iter().any(|n| text.contains(n.as_str()))
+    }
+
+    pub fn mask(&self, text: String) -> String {
+        if !self.hits(&text) {
+            return text;
+        }
+        let mut out = text;
+        for n in &self.needles {
+            if out.contains(n.as_str()) {
+                out = out.replace(n.as_str(), "***");
+            }
+        }
+        out
+    }
+}
+
 /// Buffers log lines and reports task state back to Gitea
 pub struct Reporter {
     client: Arc<ConnectClient>,
     task_id: i64,
     log_index: Arc<Mutex<i64>>,
     log_buffer: Arc<Mutex<Vec<LogRow>>>,
+    masker: Masker,
 }
 
 impl Reporter {
@@ -78,21 +125,25 @@ impl Reporter {
             task_id,
             log_index: Arc::new(Mutex::new(0)),
             log_buffer: Arc::new(Mutex::new(Vec::new())),
+            masker: Masker::default(),
         }
     }
 
-    pub async fn log(&self, content: &str) {
-        let row = LogRow {
-            time: Timestamp::now(),
-            content: content.to_string(),
-        };
-        self.log_buffer.lock().await.push(row);
+    /// Mask these secret values in every line this reporter sends.
+    pub fn with_secrets<'a>(mut self, secrets: impl IntoIterator<Item = &'a String>) -> Self {
+        self.masker = Masker::new(secrets);
+        self
     }
 
+    pub async fn log(&self, content: &str) {
+        self.logf(content.to_string()).await;
+    }
+
+    /// Every log line passes through here, so this is where secrets are masked.
     pub async fn logf(&self, content: String) {
         let row = LogRow {
             time: Timestamp::now(),
-            content,
+            content: self.masker.mask(content),
         };
         self.log_buffer.lock().await.push(row);
     }
@@ -219,8 +270,20 @@ impl Reporter {
         &self,
         result: TaskResult,
         steps: Vec<StepState>,
-        outputs: HashMap<String, String>,
+        mut outputs: HashMap<String, String>,
     ) -> Result<()> {
+        // Like GitHub, a job output carrying a secret is dropped, not sent:
+        // downstream jobs would get it in clear.
+        let leaking: Vec<String> = outputs
+            .iter()
+            .filter(|(_, v)| self.masker.hits(v))
+            .map(|(k, _)| k.clone())
+            .collect();
+        for k in leaking {
+            outputs.remove(&k);
+            self.logf(format!("⚠ Job output '{}' contains a secret — not sent", k))
+                .await;
+        }
         if let Err(e) = self.close_logs().await {
             if is_already_archived(&e) {
                 debug!("task {}: log already archived by Gitea", self.task_id);
@@ -250,6 +313,36 @@ impl Reporter {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn a_multi_line_secret_is_masked_line_by_line() {
+        let key = "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXk\n-----END OPENSSH PRIVATE KEY-----\n".to_string();
+        let m = Masker::new([&key]);
+        // The log of dg-gestion CD #45, one line at a time.
+        assert_eq!(
+            m.mask("Identity file -----BEGIN OPENSSH PRIVATE KEY----- not accessible".into()),
+            "Identity file *** not accessible"
+        );
+        assert_eq!(m.mask("b3BlbnNzaC1rZXk".into()), "***");
+        assert_eq!(
+            m.mask("+ echo b3BlbnNzaC1rZXk done".into()),
+            "+ echo *** done"
+        );
+        assert_eq!(m.mask(key.clone()), "***\n");
+        assert_eq!(m.mask("nothing secret here".into()), "nothing secret here");
+    }
+
+    #[test]
+    fn short_fragments_are_left_alone_and_longest_wins() {
+        let a = "on".to_string();
+        let b = "hunter2".to_string();
+        let c = "hunter2-extended".to_string();
+        let m = Masker::new([&a, &b, &c]);
+        assert_eq!(m.mask("turn on the lights".into()), "turn on the lights");
+        assert_eq!(m.mask("pw=hunter2-extended".into()), "pw=***");
+        assert_eq!(m.mask("pw=hunter2".into()), "pw=***");
+        assert!(!Masker::default().hits("anything"));
+    }
 
     #[test]
     fn cancellation_is_read_from_either_encoding() {

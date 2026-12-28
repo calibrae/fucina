@@ -219,7 +219,8 @@ impl Poller {
         task_state.add(task_id);
 
         tokio::spawn(async move {
-            let reporter = Arc::new(Reporter::new(client, task_id));
+            let reporter =
+                Arc::new(Reporter::new(client, task_id).with_secrets(task.secrets.values()));
             match runner::execute(
                 &task,
                 reporter.clone(),

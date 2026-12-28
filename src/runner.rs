@@ -32,6 +32,10 @@ struct Step {
     r#if: Option<String>,
 }
 
+/// Job tokens Gitea mints per task and ships in `secrets`. The only secrets
+/// still exported to every step's env.
+const JOB_TOKEN_SECRETS: [&str; 2] = ["GITHUB_TOKEN", "GITEA_TOKEN"];
+
 /// Execute a task (one job from a workflow)
 #[allow(clippy::too_many_arguments)]
 pub async fn execute(
@@ -318,13 +322,14 @@ pub async fn execute(
                 step_env.insert(k.clone(), rendered);
                 user_keys.insert(k.clone());
             }
-            // Secrets and vars sit on top, matching the prior behaviour.
-            for (k, v) in &task.secrets {
-                step_env.insert(k.clone(), v.clone());
-            }
-            for (k, v) in &task.vars {
-                step_env.insert(k.clone(), v.clone());
-            }
+            // Repo secrets reach a step only through `${{ secrets.X }}`, as on
+            // GitHub. They used to be injected as env on top of everything:
+            // a secret then silently overrode a `$GITHUB_ENV` value of the same
+            // name, and `ssh -i "$DG_DEPLOY_KEY"` printed a private key
+            // (dg-gestion CD #45). The job tokens stay (checkout and existing
+            // workflows read them from env) and vars stay, but both only fill
+            // names nothing else has set.
+            fill_job_tokens_and_vars(&mut step_env, task);
             ctx.set("env", env_to_json(&step_env));
 
             // Per-step writable files for `$GITHUB_OUTPUT` / `$GITHUB_ENV`.
@@ -1430,6 +1435,20 @@ async fn execute_uses_step(
     Ok(proto::TaskResult::Skipped)
 }
 
+/// Fill the job tokens and vars into a step env, never overriding a name
+/// already set (workflow/job/step `env:`, `$GITHUB_ENV`). Repo secrets are
+/// deliberately not exported: see the call site.
+fn fill_job_tokens_and_vars(step_env: &mut HashMap<String, String>, task: &Task) {
+    for k in JOB_TOKEN_SECRETS {
+        if let Some(v) = task.secrets.get(k) {
+            step_env.entry(k.to_string()).or_insert_with(|| v.clone());
+        }
+    }
+    for (k, v) in &task.vars {
+        step_env.entry(k.clone()).or_insert_with(|| v.clone());
+    }
+}
+
 /// Resolve the auth token for checkout. An explicit `with: token:` wins,
 /// then the job's `GITHUB_TOKEN`/`GITEA_TOKEN` (Gitea issues one per job,
 /// present in the step env via secrets and the github context), else None
@@ -1900,6 +1919,34 @@ steps:
         assert!(!env.contains_key("GITHUB_REF"));
         // workspace/runner vars are present regardless of context
         assert_eq!(env.get("GITHUB_WORKSPACE").unwrap(), "/tmp/ws");
+    }
+
+    // --- secrets in the step env ---
+
+    #[test]
+    fn repo_secrets_are_not_exported_and_never_override() {
+        // dg-gestion CD #45: the secret DG_DEPLOY_KEY overrode a $GITHUB_ENV
+        // path of the same name and `ssh -i` printed the key.
+        let mut task = Task::default();
+        task.secrets
+            .insert("DG_DEPLOY_KEY".into(), "-----BEGIN KEY-----\nabc\n".into());
+        task.secrets
+            .insert("GITHUB_TOKEN".into(), "job-token".into());
+        task.vars.insert("REGION".into(), "eu".into());
+        task.vars.insert("MODE".into(), "from-var".into());
+        let mut env = HashMap::from([
+            ("DG_DEPLOY_KEY".to_string(), "/tmp/key".to_string()),
+            ("MODE".to_string(), "from-workflow".to_string()),
+        ]);
+        fill_job_tokens_and_vars(&mut env, &task);
+        assert_eq!(env["DG_DEPLOY_KEY"], "/tmp/key");
+        assert_eq!(env["GITHUB_TOKEN"], "job-token");
+        assert_eq!(env["REGION"], "eu");
+        assert_eq!(env["MODE"], "from-workflow");
+
+        let mut bare = HashMap::new();
+        fill_job_tokens_and_vars(&mut bare, &task);
+        assert!(!bare.contains_key("DG_DEPLOY_KEY"));
     }
 
     // --- ref_name_type ---
